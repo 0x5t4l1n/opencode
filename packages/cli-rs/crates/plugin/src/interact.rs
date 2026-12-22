@@ -1006,6 +1006,14 @@ impl Router {
             Some(Hold { owner: Rc::downgrade(owner), generation, events: rest, timer: Some(timer), draining: false });
     }
 
+    /// Whether `plugin` currently holds queued input or pointer capture.
+    #[cfg(script)]
+    pub(crate) fn holding(&self, plugin: &str) -> bool {
+        let owned = |owner: &Weak<Owner>| owner.upgrade().is_some_and(|o| o.alive() && o.plugin == plugin);
+        self.hold.borrow().as_ref().is_some_and(|held| owned(&held.owner))
+            || self.capture.borrow().as_ref().is_some_and(|capture| owned(&capture.owner))
+    }
+
     /// The owner of the hold of `plugin` lets it go: what it kept is routed again. A hold of another plugin stays.
     pub(crate) fn release_for(&self, plugin: &str) {
         let generation = self.hold.borrow().as_ref().and_then(|held| {

@@ -225,6 +225,20 @@ impl Activation {
         self.disposed.get()
     }
 
+    /// Whether any claim, route or surface of this activation is still mounted.
+    #[cfg(script)]
+    pub(crate) fn has_mounted(&self) -> bool {
+        let mut claims = self.claims.borrow_mut();
+        claims.retain(|claim| claim.strong_count() > 0);
+        !claims.is_empty()
+    }
+
+    /// Whether this activation has any pending timer.
+    #[cfg(script)]
+    pub(crate) fn has_timers(&self) -> bool {
+        !self.scheduled.borrow().is_empty()
+    }
+
     /// Schedules timer `id` on the app's clock: `reply` gets `null` once `delay`, at least [`abi::MIN_TIMER`], passed,
     /// unless the activation ended or the timer was cancelled first. With [`abi::MAX_TIMERS`] of its timers scheduled
     /// already, `reply` gets the refusal at once.

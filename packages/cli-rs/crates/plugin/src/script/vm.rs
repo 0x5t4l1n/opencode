@@ -14,17 +14,22 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::io::{Read, Write};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll, Waker};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
 use oxc_allocator::Allocator;
 use oxc_parser::ParseOptions;
 use oxc_span::SourceType;
 use psychoscript::{
     Clock, CompiledModule, Diagnostic, DiagnosticKind, HostCtx, HostFunction, HostResult, HostValue, Interrupted,
-    Limits, ProgramOptions, Run, RunOutcome, Runtime, Val,
+    Limits, ProgramOptions, Run, RunOutcome, Runtime, Suspender, Val,
 };
 use psychoscript_std::modules::{LoadedModule, ModuleError, ModuleLoader, Modules};
 
@@ -36,11 +41,17 @@ pub const MEMORY: usize = 32 << 20;
 #[cfg(test)]
 thread_local! {
     static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RESUMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn made() -> usize {
     MADE.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn resumed() -> usize {
+    RESUMED.with(std::cell::Cell::get)
 }
 
 thread_local! {
@@ -296,25 +307,45 @@ fn pump(id: &str, modules: &Arc<Mutex<Vec<CompiledModule>>>) -> [(String, HostVa
 
 /// Takes the host functions from the plugin once the prelude holds them: their global is cleared, and psychoscript-std's
 /// module host keeps only `lookup` and `eval`, as `value`, for a module no plugin has, copies its argument unbounded.
-/// A run gets its globals again when it resumes, which an activation never does.
+///
+/// Re-applied on every snapshot resume with the frozen `{ lookup, eval }` object returned by the initial call:
+/// `start_for_resume` clears `resolved_globals`, so `set_global` marks both globals resolved again (preventing
+/// `__ps_mod_host.eval("opencode:plugin")` from restoring `__opencode_host`) without reading globals or invoking
+/// `Object.prototype` setters installed before sleep.
 fn seal() -> HostFunction {
-    HostFunction::direct(|ctx, _| {
+    HostFunction::direct(|ctx, args| {
         ctx.set_global(HOST_GLOBAL, Val::undefined())?;
-        let modules = ctx.get_global(MODULE_HOST_GLOBAL)?;
-        let kept = ctx.object();
-        for name in ["lookup", "eval"] {
-            let function = ctx.get(modules, name)?;
-            ctx.set(kept, name, function)?;
-        }
-        ctx.freeze(kept);
+        let kept = if !args.get(0).is_undefined() {
+            let kept = args.get(0);
+            ctx.freeze(kept);
+            kept
+        } else {
+            let modules = ctx.get_global(MODULE_HOST_GLOBAL)?;
+            let kept = ctx.object();
+            for name in ["lookup", "eval"] {
+                let function = ctx.get(modules, name)?;
+                ctx.set(kept, name, function)?;
+            }
+            ctx.freeze(kept);
+            kept
+        };
         ctx.set_global(MODULE_HOST_GLOBAL, kept)?;
-        Ok(Val::undefined())
+        with_running(|shared| shared.sealed = true);
+        Ok(kept)
     })
 }
 
 /// A host function the program calls with its own values: they cross within [`value::Crossing`] before `f` reads
 /// them, and its value is made in place. A value past the bounds is refused ([`refuse`]).
 pub(crate) fn direct(f: impl Fn(&[HostValue]) -> HostResult + Send + Sync + 'static) -> HostFunction {
+    direct_mapped(f, value::to_val)
+}
+
+/// As [`direct`], building the returned [`Val`] with `encode` (used for deep-frozen cached snapshots).
+pub(crate) fn direct_mapped<T>(
+    f: impl Fn(&[HostValue]) -> Result<T, HostValue> + Send + Sync + 'static,
+    encode: impl for<'a> Fn(&mut HostCtx<'a>, &T) -> Result<Val<'a>, Val<'a>> + Send + Sync + 'static,
+) -> HostFunction {
     HostFunction::direct(move |ctx, args| {
         if let Some(reason) = with_running(|shared| shared.refused.clone()).flatten() {
             return Err(ctx.error(&reason));
@@ -330,7 +361,7 @@ pub(crate) fn direct(f: impl Fn(&[HostValue]) -> HostResult + Send + Sync + 'sta
             }
         }
         match f(&copied) {
-            Ok(made) => value::to_val(ctx, &made),
+            Ok(made) => encode(ctx, &made),
             Err(error) => Err(thrown(ctx, error)),
         }
     })
@@ -402,6 +433,7 @@ struct Shared {
     waker: Option<Waker>,
     idle: bool,
     ready: bool,
+    sealed: bool,
     next_token: u64,
     current_token: Option<u64>,
     answer: Option<Answer>,
@@ -414,12 +446,36 @@ struct Shared {
 
 impl Shared {
     fn push(&mut self, message: Vec<HostValue>) {
-        self.inbox.push_back(HostValue::Array(message.into_iter().map(Some).collect()));
+        self.push_raw(HostValue::Array(message.into_iter().map(Some).collect()));
+    }
+
+    fn push_raw(&mut self, value: HostValue) {
+        self.inbox.push_back(value);
         self.idle = false;
         if let Some(waker) = self.waker.take() {
             waker.wake();
         }
     }
+}
+
+/// Compressed serialized state of a dormant [`Activation`].
+pub(crate) struct Snapshot {
+    bytes: Vec<u8>,
+    next_token: u64,
+}
+
+impl Snapshot {
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+/// Why [`Activation::suspend`] did not produce a snapshot.
+pub(crate) enum SuspendErr {
+    /// Suspend was refused while the VM remained alive and parked at `next()`.
+    Refused(String),
+    /// The VM ended unexpectedly and can no longer be driven.
+    Ended(String),
 }
 
 struct Next(Option<Arc<Mutex<Shared>>>);
@@ -451,7 +507,51 @@ pub(crate) struct Activation {
     slice_ms: u64,
     memory: usize,
     shared: Arc<Mutex<Shared>>,
+    suspender: Suspender,
     run: Option<RunFuture>,
+}
+
+fn build_limits(slice_ms: u64, memory: usize) -> Limits {
+    Limits {
+        timeout_ms: None,
+        slice_ms: Some(slice_ms),
+        clock: Clock::ThreadCpu,
+        max_heap_bytes: Some((memory as u64).max(1)),
+        max_output_bytes: Some(OUTPUT),
+        max_value_depth: Some(VALUE_DEPTH),
+        max_source_bytes: Some(MAX_SOURCE_BYTES),
+        max_steps: None,
+    }
+}
+
+struct WakeSignal {
+    ready: Mutex<bool>,
+    done: AtomicBool,
+    cv: Condvar,
+}
+
+impl Wake for WakeSignal {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        *lock(&self.ready) = true;
+        self.cv.notify_one();
+    }
+}
+
+fn compress(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(raw)?;
+    encoder.finish()
+}
+
+fn decompress(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut decoder = ZlibDecoder::new(bytes);
+    let mut raw = Vec::new();
+    decoder.read_to_end(&mut raw)?;
+    Ok(raw)
 }
 
 impl Activation {
@@ -460,25 +560,18 @@ impl Activation {
         #[cfg(test)]
         MADE.with(|made| made.set(made.get() + 1));
         let slice_ms = limit.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
-        let limits = Limits {
-            timeout_ms: None,
-            slice_ms: Some(slice_ms),
-            clock: Clock::ThreadCpu,
-            max_heap_bytes: Some((memory as u64).max(1)),
-            max_output_bytes: Some(OUTPUT),
-            max_value_depth: Some(VALUE_DEPTH),
-            max_source_bytes: Some(MAX_SOURCE_BYTES),
-            max_steps: None,
-        };
         let shared = Arc::new(Mutex::new(Shared { running: "setup".to_owned(), ..Shared::default() }));
         let _driving = Driving::new(&shared);
-        let runtime = compiled.runtime.clone().measure_heap(IDLE_HEAP.get()).limits(limits);
+        let runtime = compiled.runtime.clone().measure_heap(IDLE_HEAP.get()).limits(build_limits(slice_ms, memory));
         let program = runtime.program(&compiled.compiled, &ProgramOptions::default());
+        let suspender = program.suspender();
+        drop(_driving);
         let mut activation = Self {
             id: compiled.id.clone(),
             slice_ms,
             memory,
             shared,
+            suspender,
             run: Some(Box::pin(program.run_resumable_async())),
         };
         let polled = activation.poll_until_idle();
@@ -487,11 +580,153 @@ impl Activation {
             return Err(err);
         }
         polled?;
-        if !lock(&activation.shared).ready {
+        let (ready, sealed) = {
+            let shared = lock(&activation.shared);
+            (shared.ready, shared.sealed)
+        };
+        if !ready {
             activation.run = None;
             return Err(format!("{}: plugin setup did not finish", activation.id));
         }
+        if !sealed {
+            activation.run = None;
+            return Err(format!("{}: plugin activation was not sealed", activation.id));
+        }
         Ok(activation)
+    }
+
+    /// Resumes an activation from a compressed [`Snapshot`], re-binding host functions, `__ps_mod_host`, and budgets,
+    /// and re-applying `seal()` before returning. Fails closed if `seal()` does not run.
+    pub(crate) fn resume(
+        compiled: &Compiled,
+        snapshot: &Snapshot,
+        limit: Duration,
+        memory: usize,
+    ) -> Result<Self, String> {
+        #[cfg(test)]
+        RESUMED.with(|resumed| resumed.set(resumed.get() + 1));
+        let raw =
+            decompress(&snapshot.bytes).map_err(|e| format!("{}: failed to decompress snapshot: {e}", compiled.id))?;
+        let slice_ms = limit.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+        let shared = Arc::new(Mutex::new(Shared {
+            running: "resume".to_owned(),
+            ready: true,
+            next_token: snapshot.next_token,
+            ..Shared::default()
+        }));
+        let _driving = Driving::new(&shared);
+        let runtime = compiled.runtime.clone().measure_heap(IDLE_HEAP.get()).limits(build_limits(slice_ms, memory));
+        let program =
+            runtime.resume_bytes(&raw).map_err(|e| format!("{}: failed to resume snapshot: {e}", compiled.id))?;
+        let suspender = program.suspender();
+        drop(_driving);
+        // Deliver the `null` seal sentinel immediately to the restarted idempotent `next()` call so `seal()` re-runs
+        // before any plugin handler executes.
+        lock(&shared).push_raw(HostValue::Null);
+        let mut activation = Self {
+            id: compiled.id.clone(),
+            slice_ms,
+            memory,
+            shared,
+            suspender,
+            run: Some(Box::pin(program.run_resumable_async())),
+        };
+        let polled = activation.poll_until_idle();
+        if let Some(err) = lock(&activation.shared).unhandled.take() {
+            activation.run = None;
+            return Err(err);
+        }
+        polled?;
+        if !lock(&activation.shared).sealed {
+            activation.run = None;
+            return Err(format!("{}: resumed activation was not sealed", activation.id));
+        }
+        Ok(activation)
+    }
+
+    /// Tells the prelude to drop its cached read snapshots before [`Activation::suspend`] captures the heap.
+    pub(crate) fn clear_caches(&mut self) -> Result<(), String> {
+        {
+            let mut shared = lock(&self.shared);
+            "suspend".clone_into(&mut shared.running);
+            shared.current_token = None;
+            shared.answer = None;
+            shared.unhandled = None;
+            shared.push_raw(HostValue::Bool(false));
+        }
+        let polled = self.poll_until_idle();
+        let unhandled = lock(&self.shared).unhandled.take();
+        polled?;
+        if let Some(err) = unhandled {
+            self.run = None;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Suspends an idle activation into a compressed [`Snapshot`]. On [`SuspendErr::Refused`], the VM stays live.
+    pub(crate) fn suspend(&mut self) -> Result<Snapshot, SuspendErr> {
+        let Some(run) = self.run.as_mut() else {
+            return Err(SuspendErr::Ended(format!("{}: the script plugin has ended", self.id)));
+        };
+        if !lock(&self.shared).idle {
+            return Err(SuspendErr::Refused(format!("{}: activation is not idle", self.id)));
+        }
+        let signal =
+            Arc::new(WakeSignal { ready: Mutex::new(false), done: AtomicBool::new(false), cv: Condvar::new() });
+        let waker = Waker::from(signal.clone());
+        let mut cx = Context::from_waker(&waker);
+        let suspender = self.suspender.clone();
+        let max_bytes = self.memory.saturating_mul(2).max(4 << 20);
+        let _driving = Driving::new(&self.shared);
+        let (polled, reply) = std::thread::scope(|scope| {
+            let notify = signal.clone();
+            let handle = scope.spawn(move || {
+                let result = suspender.suspend(Some(max_bytes)).map_err(|err| err.message);
+                notify.done.store(true, Ordering::Release);
+                notify.wake_by_ref();
+                result
+            });
+            let polled = loop {
+                *lock(&signal.ready) = false;
+                match run.as_mut().poll(&mut cx) {
+                    Poll::Ready(outcome) => break Some(outcome),
+                    Poll::Pending => {
+                        if signal.done.load(Ordering::Acquire) {
+                            break None;
+                        }
+                        let ready = lock(&signal.ready);
+                        if !*ready && !signal.done.load(Ordering::Acquire) {
+                            let _ = signal.cv.wait_timeout(ready, Duration::from_millis(5));
+                        }
+                    }
+                }
+            };
+            let reply = handle.join().unwrap_or_else(|_| Err("suspender thread panicked".to_owned()));
+            (polled, reply)
+        });
+        match polled {
+            Some(Ok(RunOutcome::Suspended(suspended))) => {
+                self.run = None;
+                let raw = psychoscript::to_bytes(&suspended.state);
+                let bytes =
+                    compress(&raw).map_err(|e| SuspendErr::Ended(format!("{}: compress failed: {e}", self.id)))?;
+                Ok(Snapshot { bytes, next_token: lock(&self.shared).next_token })
+            }
+            Some(ended) => {
+                self.run = None;
+                let detail = match ended {
+                    Ok(RunOutcome::Done(_)) => "exited unexpectedly while suspending",
+                    Ok(RunOutcome::Suspended(_)) => unreachable!(),
+                    Err(Interrupted) => "interrupted while suspending",
+                };
+                Err(SuspendErr::Ended(format!("{}: {detail}", self.id)))
+            }
+            None => Err(SuspendErr::Refused(match reply {
+                Err(message) => message,
+                Ok(_) => "suspend returned without stopping the run".to_owned(),
+            })),
+        }
     }
 
     /// Calls handler `handler`, which the registration `running` holds, with `args`.

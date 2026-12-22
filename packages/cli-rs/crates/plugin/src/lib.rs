@@ -268,6 +268,13 @@ pub trait Host: 'static {
     fn local_revision(&self) -> Option<u64> {
         None
     }
+    /// Revisions of [`abi::Read::sessions`] and [`abi::Read::tabs`] when the host tracks them in sync with the current
+    /// read snapshot. Returning `None` falls back to content comparison.
+    fn read_revisions(&self) -> Option<ReadRevisions> {
+        None
+    }
+    /// Called after a script plugin VM goes dormant and drops its live heap.
+    fn memory_freed(&self) {}
 
     /// The input registrations of the plugins; without one, a host routes no plugin input.
     fn router(&self) -> Option<&interact::Router> {
@@ -308,6 +315,13 @@ pub trait Host: 'static {
     fn panel_input(&self, _id: &str, _surface: &str) -> Option<abi::interact::PanelInput> {
         None
     }
+}
+
+/// O(1) change revisions for the heavy script reads `sessions` and `tabs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadRevisions {
+    pub sessions: u64,
+    pub tabs: (u64, u64, u64),
 }
 
 /// What a host request of a plugin calls with its result on the UI thread: a fetch's or a program's.
@@ -464,9 +478,17 @@ fn in_process(plugin: abi::Plugin) -> Definition {
     linked(plugin.id, Rc::new(move |setup, _| (plugin.setup)(setup)), false)
 }
 
-/// What a linked plugin's setup is given beside the registration: the limits of the budget, for a carrier that
-/// enforces them itself (the script VM's slice budget).
-pub(crate) type LinkedSetup = Rc<dyn Fn(&mut abi::Setup<'_>, contain::Limits) -> Result<(), String>>;
+/// Context passed to a linked plugin's setup alongside its registration.
+pub(crate) struct LinkedContext {
+    #[cfg_attr(not(script), allow(dead_code))]
+    pub(crate) limits: contain::Limits,
+    #[cfg(script)]
+    pub(crate) lifecycle: script::dormant::Lifecycle,
+}
+
+/// What a linked plugin's setup is given beside the registration: the budget limits and, for scripts, its dormancy
+/// lifecycle handle.
+pub(crate) type LinkedSetup = Rc<dyn Fn(&mut abi::Setup<'_>, LinkedContext) -> Result<(), String>>;
 
 /// A plugin whose closures run in process on the built-ins' [`Scope`]: a built-in, or an `external` plugin whose
 /// carrier is in process too (script), which an overrun fails as it fails a library.
@@ -502,14 +524,32 @@ pub(crate) fn linked(id: impl Into<String>, run: LinkedSetup, external: bool) ->
             owners: Owners::new(setup.id(), Rc::downgrade(setup.host()), &activation),
             external,
         });
-        let limits = setup.monitor.limits();
+        #[cfg(script)]
+        let lifecycle = {
+            let weak_scope = Rc::downgrade(&scope);
+            let weak_host = Rc::downgrade(setup.host());
+            let defer_drain = Rc::new(move |drain: script::dormant::DrainFn| {
+                let weak_scope = weak_scope.clone();
+                defer(&weak_host, move |_| {
+                    if let Some(scope) = weak_scope.upgrade() {
+                        scope.run("on-event", |host| drain(host));
+                    }
+                });
+            });
+            script::dormant::Lifecycle::new(setup.id().to_owned(), setup.host(), &activation, defer_drain)
+        };
+        let context = LinkedContext {
+            limits: setup.monitor.limits(),
+            #[cfg(script)]
+            lifecycle,
+        };
         let mut api = abi::Registered::new(setup.id(), None);
         api.set_waker(activation.waker());
         api.set_link(mailbox);
         // Setup reaches the host as a command does: its effects wait on the one queue. A setup that panics runs its
         // dispose callbacks within the same call, so nothing either asked for happens.
         let (set_up, _) = scope.monitor.call(scope.slot, "setup", || {
-            scope.attempt(&**setup.host(), |host| match contain::catch(|| run(&mut api.setup_with(host), limits)) {
+            scope.attempt(&**setup.host(), |host| match contain::catch(|| run(&mut api.setup_with(host), context)) {
                 Ok(set_up) => set_up,
                 Err(panic) => {
                     api.dispose(Some(host));
@@ -1394,6 +1434,7 @@ impl abi::Read for Scoped<'_> {
         theme_mode() -> abi::ThemeMode;
         color(token: &str) -> Option<abi::Rgba>;
         session(id: &str) -> Option<abi::Session>;
+        sessions() -> Vec<abi::Session>;
         family(id: &str) -> abi::Family;
         messages(id: &str, visit: &mut dyn FnMut(&[abi::types::SessionMessageInfo]));
         message(session: &str, message: &str, visit: &mut dyn FnMut(Option<&abi::types::SessionMessageInfo>));
@@ -1908,6 +1949,10 @@ pub(crate) fn fail(
     // Invalidate before disposal so mounted claims clear their last render.
     activation.invalidate();
     activation.dispose();
+    #[cfg(script)]
+    if let Some(host) = host.upgrade() {
+        script::dormant::sync(&host);
+    }
 }
 
 /// Queued effect, dispatch depth, and whether a timer owns the work.

@@ -143,3 +143,28 @@ export default define((setup) => {
     h.wait_for("answer=undefined");
     assert!(!h.app.text().contains("Kept out?"));
 }
+
+#[test]
+fn dormancy_sweep_timer_is_absent_without_script_plugins_and_sleeps_idle_plugin() {
+    let h = support::mount(80, 24, Deps { route: Route::Home, ..support::deps(Arc::new(support::empty())) });
+    assert!(!opencode_plugin::script::sweep_armed(&h.app));
+    let init = r#"
+import { define } from "opencode:plugin"
+let n = 0
+export default define((setup) => {
+  setup.command({ name: "ping" }, (host) => host.toast({ variant: "info", message: `n=${++n}` }))
+})
+"#;
+    let sources = Sources::from_files([("plugin.toml", "id = \"test.idle\""), ("init.js", init)]);
+    opencode_tui::plugins::host::add(&h.tui, define(&sources, None).unwrap().0);
+    assert!(opencode_plugin::script::sweep_armed(&h.app));
+    _ = h.tui.keymap.dispatch("ping", None);
+    h.wait_for("n=1");
+    h.app.advance(Duration::from_secs(120));
+    h.app.advance(Duration::from_secs(60));
+    assert!(!opencode_plugin::script::has_awake(&h.app));
+    assert!(!opencode_plugin::script::sweep_armed(&h.app));
+    _ = h.tui.keymap.dispatch("ping", None);
+    h.wait_for("n=2");
+    assert!(opencode_plugin::script::has_awake(&h.app));
+}

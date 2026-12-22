@@ -1900,3 +1900,379 @@ fn the_vendored_globals_declare_what_psychoscript_has() {
         assert!(!declared.contains(omitted), "{omitted}");
     }
 }
+
+fn named_plugin(id: &str, body: &str, extra_files: &[(&str, &str)], memory: usize) -> crate::Definition {
+    let manifest = format!("id = \"{id}\"\ncontract = \"2.0\"");
+    let init = format!(
+        "import {{ define, show, sleep, text }} from \"opencode:plugin\"\nexport default define((setup) => {{\n{body}\n}})\n"
+    );
+    let mut srcs = Sources::from_files([("plugin.toml", manifest.as_str()), ("init.js", init.as_str())]);
+    for (name, content) in extra_files {
+        srcs.files.insert((*name).into(), content.as_bytes().to_vec());
+    }
+    define_with(&srcs, None, memory).unwrap().0
+}
+
+#[test]
+fn dormant_vm_preserves_state_and_reapplies_seal_and_budgets() {
+    let init = r#"
+import { bump, count } from "./state.js"
+import { define } from "opencode:plugin"
+let local = 0
+const refused = (f) => { try { f(); return "allowed" } catch (err) { return String(err) } }
+export default define((setup) => {
+  const savedSetup = setup
+  setup.command({ name: "tick" }, (host) => {
+    local += 1; bump()
+    host.toast({ variant: "info", message: `state=${local}/${count()}` })
+  })
+  setup.command({ name: "armProto" }, () => {
+    Object.defineProperty(Object.prototype, "lookup", { set() { throw new Error("proto") }, configurable: true })
+  })
+  setup.command({ name: "probe" }, (host) => {
+    const evalPrelude = refused(() => __ps_mod_host.eval("opencode:plugin")({}, __ps_mod, "opencode:plugin"))
+    const msg = [
+      `hostGlobal=${typeof __opencode_host}`,
+      `reqHost=${refused(() => require("__opencode_host"))}`,
+      `modValue=${typeof __ps_mod_host.value}`,
+      `modFrozen=${Object.isFrozen(__ps_mod_host)}`,
+      `modLookup=${refused(() => __ps_mod_host.lookup("nowhere.js", "opencode:plugin"))}`,
+      `evalPrelude=${evalPrelude}`,
+      `hostAfterEval=${typeof __opencode_host}`,
+      `modValueAfterEval=${typeof __ps_mod_host.value}`,
+      `lateSetup=${refused(() => savedSetup.command({ name: "x" }, () => {}))}`,
+      `frozenHost=${refused(() => { host.toast = null })}`,
+    ].join("|")
+    host.toast({ variant: "info", message: msg })
+  })
+  setup.command({ name: "dag" }, (host) => {
+    let d = "x"
+    for (let i = 0; i < 22; i++) d = [d, d]
+    host.toast({ variant: "info", message: d })
+  })
+  setup.command({ name: "spin" }, () => { while (true) {} })
+  setup.command({ name: "oom" }, () => {
+    const a = []
+    for (let i = 0; i < 2000; i++) a.push("x".repeat(4096))
+  })
+})
+"#;
+    let make = |memory| {
+        let mut srcs = script_sources(init);
+        srcs.files.insert(
+            "state.js".into(),
+            b"let n = 0; export const bump = () => ++n; export const count = () => n".to_vec(),
+        );
+        let h = host();
+        let reg = running(&h, define_with(&srcs, None, memory).unwrap().0);
+        (h, reg)
+    };
+    let (h, reg) = make(MEMORY);
+    run_cmd(&h, "tick", None);
+    run_cmd(&h, "armProto", None);
+    let resumed_before = vm::resumed();
+    for cycle in 1..=2 {
+        h.app.advance(Duration::from_secs(120));
+        let awake = dormant::dormant_count(&h.app) == 0;
+        assert_eq!(dormant::sweep(&h.app), usize::from(awake));
+        assert_eq!(dormant::dormant_count(&h.app), 1, "cycle {cycle}");
+        h.app.advance(Duration::from_secs(20));
+        run_cmd(&h, "tick", None);
+        assert_eq!(vm::resumed(), resumed_before + cycle, "cycle {cycle}");
+    }
+    run_cmd(&h, "probe", None);
+    assert_eq!(failure(&reg, "test.script"), None);
+    let out = said(&h);
+    assert_eq!(&out[..3], ["state=1/1", "state=2/2", "state=3/3"]);
+    for expected in [
+        "hostGlobal=undefined",
+        "modValue=undefined",
+        "modFrozen=true",
+        "cannot load after the plugin is built",
+        "hostAfterEval=undefined",
+        "modValueAfterEval=undefined",
+    ] {
+        assert!(out[3].contains(expected), "missing {expected} in {}", out[3]);
+    }
+    for blocked in ["reqHost=allowed", "evalPrelude=allowed", "lateSetup=allowed", "frozenHost=allowed"] {
+        assert!(!out[3].contains(blocked), "unexpected {blocked} in {}", out[3]);
+    }
+    for (cmd, mem, want) in
+        [("dag", MEMORY, "refused"), ("spin", MEMORY, "script budget"), ("oom", 512 << 10, "out of memory")]
+    {
+        let (h, reg) = make(mem);
+        assert_eq!(dormant::sweep_at(&h.app, h.app.now() + Duration::from_secs(120)), 1);
+        run_cmd(&h, cmd, None);
+        let err = failure(&reg, "test.script").unwrap_or_else(|| panic!("{cmd} did not fail after resume"));
+        assert!(err.contains(want), "{cmd}: {err}");
+    }
+}
+
+#[test]
+fn dormancy_sweep_policy_backoff_limit_and_busy_guards() {
+    let h = host();
+    assert!(!sweep_armed(&h.app));
+    let reg = Rc::new(Registry::define(Vec::new(), []));
+    reg.add(named_plugin("test.a", "setup.command({ name: 'a' }, () => {})", &[], MEMORY));
+    reg.add(named_plugin(
+        "test.b",
+        r#"setup.command({ name: "b" }, () => {})
+  setup.command({ name: "fetch" }, async (host) => { await host.fetch({ method: "GET", path: "/x" }) })
+  setup.command({ name: "timer" }, async () => { await sleep(500) })
+  setup.slot({ path: "home.footer" }, () => show(text("hi")))
+  setup.surface({ name: "panel", place: { type: "panel", name: "panel" } }, () => ({ type: "text", spans: [{ text: "p" }] }))
+  setup.layer({ scope: "global", keys: [{ key: "g", name: "grab", command: "b.grab", hold: true }] }, () => "consume")"#,
+        &[],
+        MEMORY,
+    ));
+    reg.activate(&dynamic(&h));
+    assert_eq!((failure(&reg, "test.a"), failure(&reg, "test.b")), (None, None));
+    assert!(sweep_armed(&h.app));
+    // 60 s: neither is cold; 120 s: at most 1 sleeps; 180 s: the second sleeps and timer disarms.
+    h.app.advance(Duration::from_secs(60));
+    assert_eq!(dormant::dormant_count(&h.app), 0);
+    h.app.advance(Duration::from_secs(60));
+    assert_eq!(dormant::dormant_count(&h.app), 1);
+    assert!(sweep_armed(&h.app));
+    h.app.advance(Duration::from_secs(60));
+    assert_eq!(dormant::dormant_count(&h.app), 2);
+    assert!(!sweep_armed(&h.app));
+    // Ping-pong wake within 15 s backs off cooldown 120 -> 240 -> 480 -> 960 -> 960; wake after 15 s resets to 120.
+    let mut now = h.app.now();
+    for expected in [120u64, 240, 480, 960, 960] {
+        if expected == 120 {
+            h.app.advance(Duration::from_secs(20));
+            run_cmd(&h, "a", None);
+            now = h.app.now();
+        }
+        assert_eq!(dormant::sweep_at(&h.app, now + Duration::from_secs(expected - 1)), 0, "early at {expected}");
+        assert_eq!(dormant::sweep_at(&h.app, now + Duration::from_secs(expected)), 1, "due at {expected}");
+        h.app.advance(Duration::from_secs(expected + 5));
+        run_cmd(&h, "a", None);
+        now = h.app.now();
+    }
+    // Busy guards on test.b: mounted slot, mounted surface, parked fetch, active timer, held input.
+    h.app.advance(Duration::from_secs(1000));
+    assert_eq!(dormant::dormant_count(&h.app), 2);
+    run_cmd(&h, "b", None);
+    let check_blocked = |label: &str| {
+        assert_eq!(dormant::sweep_at(&h.app, h.app.now() + Duration::from_secs(1000)), 0, "{label}");
+    };
+    {
+        let _slot = reg.mount(&*h, "home.footer", &crate::SlotInput::default());
+        check_blocked("mounted slot");
+    }
+    {
+        let parent = opentui::prelude::View::new(&h.app);
+        let _panel = reg.panel(&*h, "test.b", "panel", &parent).unwrap();
+        check_blocked("mounted surface");
+    }
+    run_cmd(&h, "fetch", None);
+    check_blocked("parked fetch");
+    h.reply();
+    run_cmd(&h, "timer", None);
+    check_blocked("active timer");
+    h.app.advance(Duration::from_secs(1));
+    assert!(!h.router.holding("test.b"));
+    run_cmd(&h, "b.grab", None);
+    assert!(h.router.holding("test.b"), "b.grab must hold input");
+    check_blocked("held input");
+    h.router.release_for("test.b");
+    h.app.advance(Duration::from_millis(1));
+    assert!(!h.router.holding("test.b"), "release_for must clear hold");
+    assert_eq!(failure(&reg, "test.b"), None);
+    assert_eq!(dormant::sweep_at(&h.app, h.app.now() + Duration::from_secs(1120)), 1);
+    // Disposing while dormant must not wake the VM and must keep the timer disarmed.
+    let before = vm::resumed();
+    reg.deactivate_all();
+    assert_eq!((vm::resumed(), sweep_armed(&h.app)), (before, false));
+}
+
+#[test]
+fn dormant_vm_buffers_up_to_256_events_and_replays_on_wake() {
+    let h = host();
+    let reg = plugin_with(
+        &h,
+        r#"const seen = []
+  setup.onEvent(["tui.prompt.append"], (host, ev) => {
+    seen.push(Number(ev.data.text))
+    host.toast({ variant: "info", message: `ev:${ev.data.text}` })
+  })
+  setup.command({ name: "dump" }, (host) => {
+    host.toast({ variant: "info", message: `dump:${seen.length}:${seen[0]}:${seen[seen.length - 1]}` })
+  })
+  setup.slot({ path: "home.footer" }, () => show(text("ok")))"#,
+    );
+    assert_eq!(dormant::sweep_at(&h.app, h.app.now() + Duration::from_secs(120)), 1);
+    let emit = |n: usize| {
+        let ev = abi::types::V2Event::TuiPromptAppend(abi::types::TuiPromptAppend {
+            data: abi::types::TuiPromptAppendData { text: n.to_string() },
+            ..Default::default()
+        });
+        let handlers = h.events.borrow().clone();
+        handlers.iter().for_each(|run| run(&ev));
+    };
+    for i in 0..300 {
+        emit(i);
+    }
+    assert_eq!(dormant::dormant_count(&h.app), 1, "events while dormant must not wake VM");
+    run_cmd(&h, "dump", None);
+    let msgs = said(&h);
+    assert_eq!(msgs.last().unwrap(), "dump:256:44:299");
+    assert_eq!(msgs[0], "ev:44");
+    // Waking via a read-only slot render defers event replay so `onEvent` still gets an acting host.
+    h.toasts.borrow_mut().clear();
+    assert_eq!(dormant::sweep_at(&h.app, h.app.now() + Duration::from_secs(240)), 1);
+    emit(777);
+    assert_eq!(dormant::dormant_count(&h.app), 1);
+    assert!(footer_text(&h, &reg).contains("ok"));
+    h.app.advance(Duration::from_millis(1));
+    assert_eq!((failure(&reg, "test.script"), said(&h)), (None, vec!["ev:777".into()]));
+}
+
+#[test]
+fn heavy_reads_cache_frozen_snapshots_by_stamp() {
+    use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
+    #[derive(Default)]
+    struct Data {
+        models: Option<Arc<[abi::types::ModelInfo]>>,
+        other_models: Option<Arc<[abi::types::ModelInfo]>>,
+        providers: Option<Arc<[abi::types::ProviderInfo]>>,
+        sessions: Vec<abi::Session>,
+        tabs: Vec<abi::Tab>,
+    }
+    struct CacheHost {
+        inner: Rc<TestHost>,
+        data: RefCell<Data>,
+        rev: Cell<Option<crate::ReadRevisions>>,
+        session_calls: Cell<usize>,
+    }
+    struct CacheRead<'a>(&'a CacheHost);
+    impl abi::Read for CacheRead<'_> {
+        fn theme_mode(&self) -> abi::ThemeMode {
+            abi::ThemeMode::Dark
+        }
+        fn color(&self, _: &str) -> Option<abi::Rgba> {
+            None
+        }
+        fn models(&self, loc: Option<&abi::LocationRef>) -> Option<Arc<[abi::types::ModelInfo]>> {
+            let data = self.0.data.borrow();
+            match loc {
+                Some(l) if l.directory == "/b" => data.other_models.clone(),
+                _ => data.models.clone(),
+            }
+        }
+        fn providers(&self, _: Option<&abi::LocationRef>) -> Option<Arc<[abi::types::ProviderInfo]>> {
+            self.0.data.borrow().providers.clone()
+        }
+        fn sessions(&self) -> Vec<abi::Session> {
+            self.0.session_calls.set(self.0.session_calls.get() + 1);
+            self.0.data.borrow().sessions.clone()
+        }
+        fn tabs(&self) -> Vec<abi::Tab> {
+            self.0.data.borrow().tabs.clone()
+        }
+    }
+    impl Host for CacheHost {
+        fn app(&self) -> &opentui::App {
+            self.inner.app()
+        }
+        fn theme(&self) -> opencode_tui_ui::theme::Theme {
+            self.inner.theme()
+        }
+        fn keymap(&self) -> &opencode_tui_ui::dialog::DialogKeymap {
+            self.inner.keymap()
+        }
+        fn toast(&self, toast: &abi::Toast) {
+            self.inner.toast(toast);
+        }
+        fn read(&self, f: &mut dyn FnMut(&dyn abi::Read)) {
+            f(&CacheRead(self));
+        }
+        fn read_revisions(&self) -> Option<crate::ReadRevisions> {
+            self.rev.get()
+        }
+    }
+    let model = |id: &str| -> abi::types::ModelInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "modelID": id, "providerID": "p", "name": id,
+            "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+            "variants": [], "time": { "released": 0 }, "cost": [], "status": "active",
+            "enabled": true, "limit": { "context": 1000, "output": 100 },
+        }))
+        .unwrap()
+    };
+    let provider = |id: &str| -> abi::types::ProviderInfo {
+        serde_json::from_value(serde_json::json!({ "id": id, "name": id, "activation": "auto", "package": "p" }))
+            .unwrap()
+    };
+    let ch = Rc::new(CacheHost {
+        inner: host(),
+        data: RefCell::new(Data {
+            models: Some(Arc::from([model("m1")])),
+            other_models: None,
+            providers: Some(Arc::from([provider("p1")])),
+            sessions: vec![abi::Session {
+                info: abi::types::SessionInfo { title: Some("s1".into()), ..Default::default() },
+                status: abi::SessionStatus::Idle,
+            }],
+            tabs: vec![abi::Tab { session_id: "t1".into(), active: true, ..Default::default() }],
+        }),
+        rev: Cell::new(Some(crate::ReadRevisions { sessions: 1, tabs: (1, 1, 1) })),
+        session_calls: Cell::new(0),
+    });
+    let init = r#"
+import { define } from "opencode:plugin"
+let prev = null
+const cantMutate = (fn) => { try { fn(); return false } catch { return true } }
+export default define((setup) => {
+  setup.command({ name: "check" }, (host) => {
+    const m = host.models(), p = host.providers(), s = host.sessions(), t = host.tabs(), mb = host.models({ directory: "/b" })
+    const same = prev ? [m === prev.m, p === prev.p, s === prev.s, t === prev.t].join(",") : "first"
+    const frozen = [Object.isFrozen(m), Object.isFrozen(m[0]), cantMutate(() => { m[0].name = "x" }), Object.isFrozen(s), Object.isFrozen(s[0]), Object.isFrozen(t[0])].every(Boolean)
+    prev = { m, p, s, t }
+    host.toast({ variant: "info", message: `${same}|${frozen}|${m[0].id}:${p[0].id}:${s[0].info.title}:${t[0].session_id}:${mb ? mb[0].id : "none"}` })
+  })
+})
+"#;
+    let reg = Registry::define(Vec::new(), []);
+    reg.add(define(&script_sources(init), None).unwrap().0);
+    let dyn_host: Rc<dyn Host> = ch.clone();
+    reg.activate(&dyn_host);
+    run_cmd(&ch.inner, "check", None);
+    assert_eq!(failure(&reg, "test.script"), None);
+    run_cmd(&ch.inner, "check", None);
+    assert_eq!(failure(&reg, "test.script"), None);
+    // Unchanged revisions skip `Read::sessions()` completely.
+    assert_eq!(ch.session_calls.get(), 1);
+    {
+        let mut d = ch.data.borrow_mut();
+        d.models = Some(Arc::from([model("m2")]));
+        d.other_models = Some(Arc::from([model("mb")]));
+        d.providers = Some(Arc::from([provider("p2")]));
+        d.sessions[0].info.title = Some("s2".into());
+        d.tabs[0].session_id = "t2".into();
+    }
+    ch.rev.set(Some(crate::ReadRevisions { sessions: 2, tabs: (1, 2, 1) }));
+    run_cmd(&ch.inner, "check", None);
+    // Without host revisions, unchanged content still hits via SHA-256 stamp.
+    ch.rev.set(None);
+    run_cmd(&ch.inner, "check", None);
+    // Clear other_models to None, then sleep and mutate sessions without bumping rev (cache clears on sleep).
+    ch.rev.set(Some(crate::ReadRevisions { sessions: 2, tabs: (1, 2, 1) }));
+    ch.data.borrow_mut().other_models = None;
+    assert_eq!(dormant::sweep_at(&ch.inner.app, ch.inner.app.now() + Duration::from_secs(120)), 1);
+    ch.data.borrow_mut().sessions[0].info.title = Some("s3".into());
+    run_cmd(&ch.inner, "check", None);
+    assert_eq!(
+        said(&ch.inner),
+        [
+            "first|true|m1:p1:s1:t1:none",
+            "true,true,true,true|true|m1:p1:s1:t1:none",
+            "false,false,false,false|true|m2:p2:s2:t2:mb",
+            "true,true,true,true|true|m2:p2:s2:t2:mb",
+            "false,false,false,false|true|m2:p2:s3:t2:none",
+        ]
+    );
+}

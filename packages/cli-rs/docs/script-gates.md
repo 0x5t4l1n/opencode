@@ -38,7 +38,10 @@ What changed with 0.6.0, and why:
   compiles it, and the host parses each file once more to screen it and to guard its statements against the module
   lowering (14 ms of the 1 MiB file's compile: 10.5 ms to parse, 1.9 ms to bound its nesting, 1.6 ms to walk it).
 - **The idle heap holds psychoscript-std's module runtime** (G5): its namespaces and the getters of each module's
-  exports. The host functions are a global the prelude takes, not a module.
+  exports. The host functions are a global the prelude takes, not a module. Idle activations with no mounted claim or
+  surface, parked wait, timer, or held input are suspended to compressed snapshot bytes after 120 s (60 s sweep, at most
+  one per sweep) and resumed on demand with `seal()` re-applied; `models`, `providers`, `sessions`, and `tabs` cache
+  deep-frozen snapshots by stamp.
 - **A runaway regular expression is refused at load** (G6), not stopped: psychoscript checks the slice between a
   regular expression's matches, not inside one, so a pattern of an exponential shape is refused as the plugin loads,
   naming its file, line and column ([`plugins.md`](plugins.md#what-stops-a-script-plugin)). A pattern built at runtime,

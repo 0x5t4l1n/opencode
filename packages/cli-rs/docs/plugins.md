@@ -525,6 +525,12 @@ allocation went past its 32 MiB script heap cap`), and host-side crossing refusa
 - **Crossing & waits:** the host copies a value as it crosses, within the message bounds above, and re-checks it on
   decode; after a refusal every host call throws it again and the run stops at its next wait. Exceeding 256 pending
   waits throws; a 65th concurrent dialog resolves to `undefined` at once. Sources compile off the UI thread.
+- **Idle dormancy & cached reads:** a sweep runs every 60 s only while at least one script plugin is awake and suspends
+  at most one idle plugin per sweep after 120 s (backing off on wakes within 15 s, up to 960 s) when it has no mounted
+  claim or surface, parked async task, active timer, or held input. Its VM state is kept as compressed snapshot bytes
+  (up to 256 `onEvent` calls are buffered while dormant and replayed on wake); resuming re-binds host functions,
+  re-applies `seal()`, and preserves CPU/heap/crossing budgets. `models`, `providers`, `sessions`, and `tabs` return
+  deep-frozen snapshots cached by host stamp and cleared before sleep.
 
 ## Running plugins
 

@@ -22,6 +22,7 @@ unicode-width.workspace = true
 opencode-api-types.workspace = true
 url.workspace = true
 ring.workspace = true
+flate2 = { workspace = true, optional = true }
 psychoscript = { workspace = true, optional = true }
 psychoscript-std = { workspace = true, optional = true }
 oxc_allocator = { workspace = true, optional = true }
@@ -37,6 +38,7 @@ default = ["ts", "script"]
 ts = []
 # Disable script plugins at runtime with `OPENCODE_PLUGIN_SCRIPT=0`.
 script = [
+    "dep:flate2",
     "dep:psychoscript",
     "dep:psychoscript-std",
     "dep:oxc_allocator",

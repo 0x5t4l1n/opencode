@@ -2,7 +2,7 @@
 // functions from the run's global and seals them (`seal`) before any of the plugin's code runs: the plugin reaches them
 // only through what this module exports.
 const host = __opencode_host
-host.seal()
+const sealedModules = host.seal()
 const {
   clientKeys,
   done,
@@ -22,6 +22,7 @@ const {
   rawSetOwner,
   rawSetup,
   rawSleep,
+  rawSnapshot,
   ready,
   regCodeBlock,
   regCommand,
@@ -34,6 +35,7 @@ const {
   regSlot,
   regStorageKey,
   regSurface,
+  seal,
   setCanWait,
   taskEnded,
 } = host
@@ -47,10 +49,58 @@ export const KEEP = Object.freeze({ type: "keep" })
 export const HIDE = Object.freeze({ type: "hide" })
 
 const SLOTS = 64
+const MAX_LOC_CACHE = 8
 const CHANGED_LISTS = ["sessions", "lists", "messages", "locations"]
 const handlers = []
 // The promises of waits the host started, by its id; `dispatch` settles them.
 const waits = new Map()
+// Stamp-cached, deep-frozen snapshots for heavy reads; cleared before suspending the VM.
+const snapshots = { models: new Map(), providers: new Map(), sessions: null, tabs: null }
+
+function clearSnapshots() {
+  snapshots.models.clear()
+  snapshots.providers.clear()
+  snapshots.sessions = null
+  snapshots.tabs = null
+}
+
+function locKey(loc) {
+  if (loc === undefined || loc === null) return ""
+  if (typeof loc !== "object" || typeof loc.directory !== "string") return null
+  if (loc.workspace !== undefined && loc.workspace !== null && typeof loc.workspace !== "string") return null
+  return loc.workspace === undefined || loc.workspace === null
+    ? "0:" + loc.directory
+    : "1:" + loc.directory.length + ":" + loc.directory + ":" + loc.workspace
+}
+
+function cachedList(slot, kind) {
+  const hit = snapshots[slot]
+  const res = rawSnapshot(kind, hit ? hit.stamp : 0)
+  if (res === true) return hit.value
+  snapshots[slot] = { stamp: res[0], value: res[1] }
+  return res[1]
+}
+
+function cachedCatalog(slot, kind, loc) {
+  const key = locKey(loc)
+  if (key === null) return rawSnapshot(kind, 0, loc)
+  const map = snapshots[slot]
+  const hit = map.get(key)
+  const res = rawSnapshot(kind, hit ? hit.stamp : 0, loc)
+  if (res === undefined) {
+    if (hit) map.delete(key)
+    return undefined
+  }
+  if (res === true) return hit.value
+  if (hit) {
+    hit.stamp = res[0]
+    hit.value = res[1]
+  } else {
+    if (map.size >= MAX_LOC_CACHE) map.delete(map.keys().next().value)
+    map.set(key, { stamp: res[0], value: res[1] })
+  }
+  return res[1]
+}
 
 // A wait's promise: `started` is its id, or why the host could not start it.
 function wait(started) {
@@ -283,7 +333,18 @@ export async function start(entry, file) {
     throw new TypeError("plugin setup cannot wait")
   }
   ready()
-  for (;;) dispatch(await next())
+  for (;;) {
+    const call = await next()
+    if (call === null) {
+      seal(sealedModules)
+      continue
+    }
+    if (call === false) {
+      clearSnapshots()
+      continue
+    }
+    dispatch(call)
+  }
 }
 
 export function define(setup) {
@@ -294,7 +355,13 @@ export function define(setup) {
 function tasked() {
   setCanWait(false)
   const [setupId, setupOptions] = rawSetup()
-  const readObj = Object.freeze({ ...rawRead })
+  const cachedReads = {
+    models: (loc) => cachedCatalog("models", 0, loc),
+    providers: (loc) => cachedCatalog("providers", 1, loc),
+    sessions: () => cachedList("sessions", 2),
+    tabs: () => cachedList("tabs", 3),
+  }
+  const readObj = Object.freeze({ ...rawRead, ...cachedReads })
   const dialogs = new Map()
   const slots = new Array(SLOTS).fill(null)
   const closedCmd = setupId + ".task.closed"
@@ -335,6 +402,7 @@ function tasked() {
 
   const hostObj = Object.freeze({
     ...rawHost,
+    ...cachedReads,
     fetch: (spec) => wait(rawFetch(spec)),
     foreground: (spec) => wait(rawForeground(spec)),
     select: (spec) => askDialog("host.select", "select", spec),

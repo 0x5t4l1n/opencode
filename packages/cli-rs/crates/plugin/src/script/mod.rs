@@ -2,6 +2,7 @@
 
 mod asi;
 pub(crate) mod bind;
+pub(crate) mod dormant;
 mod regex;
 pub(crate) mod value;
 pub(crate) mod vm;
@@ -14,6 +15,7 @@ mod tests;
 use std::path::Path;
 use std::rc::Rc;
 
+pub use dormant::{SWEEP_INTERVAL, has_awake, sweep, sweep_armed};
 pub use vm::MEMORY;
 
 use crate::loader::approval::Artifact;
@@ -74,8 +76,9 @@ impl Built {
     pub fn define(self, options: Option<&str>, memory: usize) -> Result<(Definition, ErrorFn), String> {
         let compiled = Rc::new(self.compiled);
         let options = options.map(str::to_owned);
-        let run: crate::LinkedSetup = Rc::new(move |setup, limits| {
-            bind::setup(&compiled, setup, limits.overrun, memory, options.as_deref()).map(drop)
+        let run: crate::LinkedSetup = Rc::new(move |setup, linked| {
+            bind::setup_managed(&compiled, setup, linked.limits.overrun, memory, options.as_deref(), linked.lifecycle)
+                .map(drop)
         });
         let definition = crate::linked(self.manifest.id, run, true);
         let error = definition.error.clone().ok_or("a linked definition reports its failure")?;
@@ -98,7 +101,5 @@ pub fn idle_memory(sources: &Sources) -> Result<u64, String> {
     let limit = crate::contain::Limits::default().overrun;
     let plugin =
         vm::measuring_idle_heap(|| bind::setup(&built.compiled, &mut registered.setup(), limit, MEMORY, None))?;
-    let vm = plugin.vm.borrow();
-    let vm = vm.as_ref().ok_or("the plugin has ended")?;
-    vm.heap_bytes().ok_or_else(|| "the activation did not measure its heap".to_owned())
+    plugin.heap_bytes().ok_or_else(|| "the activation did not measure its heap".to_owned())
 }

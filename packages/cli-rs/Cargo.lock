@@ -1289,6 +1289,7 @@ dependencies = [
 name = "opencode-plugin"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "libc",
  "log",
  "opencode-api-types",

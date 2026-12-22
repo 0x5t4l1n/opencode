@@ -7,11 +7,12 @@
 //! A wait (`host.fetch`, `sleep`, a `client` call) is a direct call that starts it and returns its id; its outcome
 //! reaches the program through the activation's inbox ([`Activation::settle`]), which settles the prelude's promise.
 
-use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::io;
 use std::rc::Rc;
-use std::sync::{OnceLock, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock, Weak, mpsc};
+use std::time::{Duration, Instant};
 
 use opencode_plugin_abi::interact::{self, Handled};
 use opencode_plugin_abi::{self as abi, v2};
@@ -19,10 +20,14 @@ use psychoscript::{HostError, HostFunction, HostResult, HostString, HostValue, V
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use super::dormant::{self, Lifecycle, MAX_BUFFERED_EVENTS, Warmth};
 use super::value;
-use super::vm::{self, Activation, CallOutcome, Compiled, HostBindings};
+use super::vm::{self, Activation, CallOutcome, Compiled, HostBindings, SuspendErr};
 use crate::client;
 use crate::current::{ChangedSlot, Current, Enter, EnterChanged, Slot};
+
+/// Maximum per-location entries kept for cached `models` / `providers` snapshots.
+const MAX_LOC_CACHE: usize = 8;
 
 /// The host-provided `opencode:plugin` module source.
 pub(crate) const PRELUDE: &str = include_str!("prelude.js");
@@ -101,48 +106,408 @@ struct PendingWait {
     running: String,
 }
 
-/// A live script plugin activation held by its registered host callbacks.
+enum VmState {
+    Live(Activation),
+    Dormant(vm::Snapshot),
+    Ended,
+}
+
+struct BufferedEvent {
+    handler: u32,
+    running: Rc<str>,
+    event: abi::types::V2Event,
+}
+
+struct CatalogEntry<T> {
+    location: Option<abi::LocationRef>,
+    value: Weak<[T]>,
+    stamp: u64,
+}
+
+#[derive(Default)]
+struct ListEntry<R> {
+    revision: Option<R>,
+    digest: Option<[u8; 32]>,
+    stamp: u64,
+}
+
+#[derive(Default)]
+struct ReadCache {
+    next_stamp: u64,
+    models: Vec<CatalogEntry<abi::types::ModelInfo>>,
+    providers: Vec<CatalogEntry<abi::types::ProviderInfo>>,
+    sessions: ListEntry<u64>,
+    tabs: ListEntry<(u64, u64, u64)>,
+}
+
+enum SnapshotReply {
+    Missing,
+    Unchanged,
+    Fresh(u64, HostValue),
+}
+
+struct DigestWriter(ring::digest::Context);
+
+impl io::Write for DigestWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hash_json<T: Serialize + ?Sized>(value: &T) -> Option<[u8; 32]> {
+    let mut writer = DigestWriter(ring::digest::Context::new(&ring::digest::SHA256));
+    serde_json::to_writer(&mut writer, value).ok()?;
+    writer.0.finish().as_ref().try_into().ok()
+}
+
+fn bump_stamp(next: &mut u64) -> u64 {
+    *next = next.wrapping_add(1).max(1);
+    *next
+}
+
+fn check_catalog<T: Serialize>(
+    next: &mut u64,
+    entries: &mut Vec<CatalogEntry<T>>,
+    location: Option<abi::LocationRef>,
+    current: Option<Arc<[T]>>,
+    seen: u64,
+) -> Result<SnapshotReply, HostValue> {
+    let pos = entries.iter().position(|entry| entry.location == location);
+    let Some(arc) = current else {
+        if let Some(index) = pos {
+            entries.remove(index);
+        }
+        return Ok(SnapshotReply::Missing);
+    };
+    if let Some(index) = pos
+        && entries[index].value.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, &arc))
+    {
+        let stamp = entries[index].stamp;
+        if seen != 0 && stamp == seen {
+            return Ok(SnapshotReply::Unchanged);
+        }
+        return Ok(SnapshotReply::Fresh(stamp, out(arc.as_ref())?));
+    }
+    let stamp = bump_stamp(next);
+    let entry = CatalogEntry { location, value: Arc::downgrade(&arc), stamp };
+    match pos {
+        Some(index) => entries[index] = entry,
+        None => {
+            if entries.len() >= MAX_LOC_CACHE {
+                entries.remove(0);
+            }
+            entries.push(entry);
+        }
+    }
+    Ok(SnapshotReply::Fresh(stamp, out(arc.as_ref())?))
+}
+
+fn check_list<T: Serialize, R: Copy + PartialEq>(
+    next: &mut u64,
+    entry: &mut ListEntry<R>,
+    revision: Option<R>,
+    seen: u64,
+    fetch: impl FnOnce() -> T,
+) -> Result<SnapshotReply, HostValue> {
+    if revision.is_some() && entry.revision == revision && seen != 0 && entry.stamp == seen {
+        return Ok(SnapshotReply::Unchanged);
+    }
+    let value = fetch();
+    let digest = hash_json(&value);
+    if digest.is_some() && entry.digest == digest {
+        entry.revision = revision;
+        if seen != 0 && entry.stamp == seen {
+            return Ok(SnapshotReply::Unchanged);
+        }
+        return Ok(SnapshotReply::Fresh(entry.stamp, out(&value)?));
+    }
+    let stamp = bump_stamp(next);
+    *entry = ListEntry { revision, digest, stamp };
+    Ok(SnapshotReply::Fresh(stamp, out(&value)?))
+}
+
+impl ReadCache {
+    fn clear(&mut self) {
+        self.models.clear();
+        self.providers.clear();
+        self.sessions = ListEntry::default();
+        self.tabs = ListEntry::default();
+    }
+}
+
+/// A live or dormant script plugin activation held by its registered host callbacks.
 pub(crate) struct Plugin {
-    pub(crate) vm: RefCell<Option<Activation>>,
+    state: RefCell<VmState>,
     tasks: RefCell<TaskState>,
     /// `[setup id, options]`, which the prelude's `tasked` reads.
     setup: HostValue,
+    compiled: Compiled,
+    limit: Duration,
+    memory: usize,
+    lifecycle: Option<Lifecycle>,
+    warmth: Cell<Option<Warmth>>,
+    buffered: RefCell<VecDeque<BufferedEvent>>,
+    drain_scheduled: Cell<bool>,
+    snapshots: RefCell<ReadCache>,
 }
 
 impl Plugin {
+    pub(crate) fn heap_bytes(&self) -> Option<u64> {
+        match &*self.state.borrow() {
+            VmState::Live(vm) => vm.heap_bytes(),
+            VmState::Dormant(_) | VmState::Ended => None,
+        }
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.state.try_borrow().is_ok_and(|state| matches!(*state, VmState::Live(_)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_dormant(&self) -> bool {
+        self.state.try_borrow().is_ok_and(|state| matches!(*state, VmState::Dormant(_)))
+    }
+
+    pub(crate) fn is_ended(&self) -> bool {
+        self.state.try_borrow().is_ok_and(|state| matches!(*state, VmState::Ended))
+    }
+
+    pub(crate) fn is_disposed(&self) -> bool {
+        self.lifecycle.as_ref().is_some_and(Lifecycle::is_disposed)
+    }
+
+    fn busy(&self) -> bool {
+        let tasks = self.tasks.borrow();
+        if tasks.parked > 0 || !tasks.waits.is_empty() || !self.buffered.borrow().is_empty() {
+            return true;
+        }
+        self.lifecycle.as_ref().is_none_or(Lifecycle::busy)
+    }
+
+    /// Updates warmth at `now` and returns the idle-start timestamp if this plugin is eligible to sleep.
+    pub(crate) fn idle_since(&self, now: Instant) -> Option<Instant> {
+        if !self.is_live() || self.is_disposed() {
+            return None;
+        }
+        let current = self.warmth.get().unwrap_or_else(|| Warmth::warm(now));
+        if self.busy() {
+            self.warmth.set(Some(current.active(now)));
+            return None;
+        }
+        self.warmth.set(Some(current));
+        current.eligible(now)
+    }
+
+    /// Suspends a live, idle VM to compressed snapshot bytes. Returns `true` when it transitioned to dormant.
+    pub(crate) fn try_sleep(&self, now: Instant) -> bool {
+        if self.busy() {
+            return false;
+        }
+        let Ok(mut guard) = self.state.try_borrow_mut() else { return false };
+        let VmState::Live(vm) = &mut *guard else { return false };
+        if let Err(error) = vm.clear_caches() {
+            log::warn!("script plugin {}: failed to clear caches before sleep: {error}", self.id());
+            *guard = VmState::Ended;
+            self.snapshots.borrow_mut().clear();
+            return false;
+        }
+        self.snapshots.borrow_mut().clear();
+        match vm.suspend() {
+            Ok(snapshot) => {
+                let bytes = snapshot.len();
+                *guard = VmState::Dormant(snapshot);
+                drop(guard);
+                let current = self.warmth.get().unwrap_or_else(|| Warmth::warm(now));
+                self.warmth.set(Some(current.slept(now)));
+                log::debug!("script plugin {}: suspended VM to {bytes} compressed bytes", self.id());
+                if let Some(lifecycle) = &self.lifecycle {
+                    lifecycle.memory_freed();
+                }
+                true
+            }
+            Err(SuspendErr::Refused(reason)) => {
+                log::warn!("script plugin {}: suspend refused, staying live: {reason}", self.id());
+                self.warmth.set(Some(Warmth::backed_off(now)));
+                false
+            }
+            Err(SuspendErr::Ended(error)) => {
+                log::error!("script plugin {}: ended while suspending: {error}", self.id());
+                *guard = VmState::Ended;
+                false
+            }
+        }
+    }
+
+    fn id(&self) -> &str {
+        self.lifecycle.as_ref().map_or("<unmanaged>", Lifecycle::id)
+    }
+
+    fn buffer_if_dormant(&self, handler: u32, running: &Rc<str>, event: &abi::types::V2Event) -> bool {
+        if !self.state.try_borrow().is_ok_and(|state| matches!(*state, VmState::Dormant(_))) {
+            return false;
+        }
+        let mut buffered = self.buffered.borrow_mut();
+        if buffered.len() >= MAX_BUFFERED_EVENTS {
+            buffered.pop_front();
+        }
+        buffered.push_back(BufferedEvent { handler, running: running.clone(), event: event.clone() });
+        true
+    }
+
+    fn drain_buffered(&self, vm: &mut Activation, host: &dyn abi::Host) -> Result<(), String> {
+        self.drain_scheduled.set(false);
+        while let Some(item) = self.buffered.borrow_mut().pop_front() {
+            let value = value::to_host(&item.event).map_err(|error| error.to_string())?;
+            let result = vm.call(item.handler, &item.running, vec![value]);
+            host.set_owner(None);
+            result?;
+        }
+        Ok(())
+    }
+
+    fn schedule_event_drain(self: &Rc<Self>) {
+        if self.drain_scheduled.replace(true) {
+            return;
+        }
+        let Some(lifecycle) = &self.lifecycle else {
+            self.drain_scheduled.set(false);
+            return;
+        };
+        let plugin = std::rc::Rc::downgrade(self);
+        lifecycle.defer_drain(Box::new(move |host| {
+            let Some(plugin) = plugin.upgrade() else { return };
+            plugin.drain_scheduled.set(false);
+            if plugin.buffered.borrow().is_empty() || plugin.is_disposed() {
+                return;
+            }
+            plugin.run(Current::acting(host), |_| Ok(()));
+        }));
+    }
+
     fn run<R>(self: &Rc<Self>, current: Current, f: impl FnOnce(&mut Activation) -> Result<R, String>) -> R {
+        let mut schedule_drain = false;
         let called = CURRENT.with(|slot| {
             let _enter = Enter::new(slot, current);
             let _entered = Entered::new(self);
-            let result = match self.vm.try_borrow_mut() {
-                Ok(mut guard) => match guard.as_mut() {
-                    Some(vm) => f(vm),
-                    None => Err("the plugin has ended".to_owned()),
-                },
+            let now = self.lifecycle.as_ref().and_then(Lifecycle::now);
+            let mut woke = false;
+            let result = match self.state.try_borrow_mut() {
+                Ok(mut guard) => {
+                    let live = match &*guard {
+                        VmState::Live(_) => {
+                            if let Some(now) = now {
+                                let warmth = self.warmth.get().unwrap_or_else(|| Warmth::warm(now));
+                                self.warmth.set(Some(warmth.active(now)));
+                            }
+                            Ok(())
+                        }
+                        VmState::Dormant(_) => {
+                            let VmState::Dormant(snapshot) = std::mem::replace(&mut *guard, VmState::Ended) else {
+                                unreachable!()
+                            };
+                            match Activation::resume(&self.compiled, &snapshot, self.limit, self.memory) {
+                                Ok(vm) => {
+                                    *guard = VmState::Live(vm);
+                                    woke = true;
+                                    if let Some(now) = now {
+                                        let warmth = self.warmth.get().unwrap_or_else(|| Warmth::warm(now));
+                                        self.warmth.set(Some(warmth.woke(now)));
+                                    }
+                                    Ok(())
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        VmState::Ended => Err("the plugin has ended".to_owned()),
+                    };
+                    live.and_then(|()| {
+                        let VmState::Live(vm) = &mut *guard else { unreachable!() };
+                        if !self.buffered.borrow().is_empty() {
+                            if let Ok(host) = current.host() {
+                                self.drain_buffered(vm, host)?;
+                            } else {
+                                schedule_drain = true;
+                            }
+                        }
+                        f(vm)
+                    })
+                }
                 Err(_) => Err("re-entrant call into a running script plugin".to_owned()),
             };
+            if woke && let Some(lifecycle) = &self.lifecycle {
+                lifecycle.sync_sweep();
+            }
             if let Ok(host) = current.host() {
                 host.set_owner(None);
             }
             result
         });
+        if schedule_drain && called.is_ok() {
+            self.schedule_event_drain();
+        }
         called.unwrap_or_else(|error| self.fail(error))
     }
 
+    fn end(&self) {
+        if let Ok(mut guard) = self.state.try_borrow_mut() {
+            *guard = VmState::Ended;
+        }
+        self.buffered.borrow_mut().clear();
+        self.snapshots.borrow_mut().clear();
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.sync_sweep();
+        }
+    }
+
     fn fail(&self, error: String) -> ! {
-        self.vm.borrow_mut().take();
+        self.end();
         std::panic::resume_unwind(Box::new(error))
     }
 }
 
-/// Starts a script plugin activation for `compiled`, runs its `setup` against `setup`, and returns the `Plugin` held
-/// by the registered callbacks.
+impl Drop for Plugin {
+    fn drop(&mut self) {
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.unregister();
+        }
+    }
+}
+
+/// Starts an unmanaged script plugin activation (used by heap measurement, twins and unit tests without a host `App`).
 pub(crate) fn setup(
     compiled: &Compiled,
     setup: &mut abi::Setup<'_>,
     limit: Duration,
     memory: usize,
     options: Option<&str>,
+) -> Result<Rc<Plugin>, String> {
+    setup_inner(compiled, setup, limit, memory, options, None)
+}
+
+/// Starts a managed script plugin activation and registers it with the host `App`'s dormancy sweep.
+pub(crate) fn setup_managed(
+    compiled: &Compiled,
+    setup: &mut abi::Setup<'_>,
+    limit: Duration,
+    memory: usize,
+    options: Option<&str>,
+    lifecycle: Lifecycle,
+) -> Result<Rc<Plugin>, String> {
+    setup_inner(compiled, setup, limit, memory, options, Some(lifecycle))
+}
+
+fn setup_inner(
+    compiled: &Compiled,
+    setup: &mut abi::Setup<'_>,
+    limit: Duration,
+    memory: usize,
+    options: Option<&str>,
+    lifecycle: Option<Lifecycle>,
 ) -> Result<Rc<Plugin>, String> {
     let options = match options {
         Some(text) => {
@@ -153,19 +518,31 @@ pub(crate) fn setup(
         None => HostValue::Undefined,
     };
     let setup_id = HostValue::from(setup.id());
+    let warmth = lifecycle.as_ref().and_then(Lifecycle::now).map(Warmth::warm);
     let plugin = Rc::new(Plugin {
-        vm: RefCell::new(None),
+        state: RefCell::new(VmState::Ended),
         tasks: RefCell::default(),
         setup: HostValue::Array(vec![Some(setup_id), Some(options)]),
+        compiled: compiled.clone(),
+        limit,
+        memory,
+        lifecycle,
+        warmth: Cell::new(warmth),
+        buffered: RefCell::default(),
+        drain_scheduled: Cell::new(false),
+        snapshots: RefCell::default(),
     });
     let activation = CURRENT.with(|slot| {
         let _enter = Enter::new(slot, Current::setting_up(setup));
         let _entered = Entered::new(&plugin);
         Activation::start(compiled, limit, memory)
     })?;
-    *plugin.vm.borrow_mut() = Some(activation);
+    *plugin.state.borrow_mut() = VmState::Live(activation);
     plugin.tasks.borrow_mut().can_wait = true;
     register_wait_callbacks(setup, &plugin);
+    if let Some(lifecycle) = &plugin.lifecycle {
+        dormant::register(&plugin, lifecycle);
+    }
     Ok(plugin)
 }
 
@@ -316,6 +693,52 @@ pub(super) fn bindings(plugin_id: &str) -> HostBindings {
                     }
                 })
             }),
+        ),
+        (
+            "rawSnapshot",
+            vm::direct_mapped(
+                |args| {
+                    let read = CURRENT.with(Slot::get).read().map_err(located)?;
+                    let plugin = active()?;
+                    let kind = arg(args, 0).as_f64().unwrap_or(-1.0) as i32;
+                    let seen = arg(args, 1).as_f64().map_or(0, |n| n.max(0.0) as u64);
+                    let location =
+                        if kind == 0 || kind == 1 { decode_optional::<abi::LocationRef>(arg(args, 2))? } else { None };
+                    let revisions = plugin.lifecycle.as_ref().and_then(Lifecycle::read_revisions);
+                    let cache = &mut *plugin.snapshots.borrow_mut();
+                    match kind {
+                        0 => {
+                            let current = read.models(location.as_ref());
+                            check_catalog(&mut cache.next_stamp, &mut cache.models, location, current, seen)
+                        }
+                        1 => {
+                            let current = read.providers(location.as_ref());
+                            check_catalog(&mut cache.next_stamp, &mut cache.providers, location, current, seen)
+                        }
+                        2 => check_list(
+                            &mut cache.next_stamp,
+                            &mut cache.sessions,
+                            revisions.map(|r| r.sessions),
+                            seen,
+                            || read.sessions(),
+                        ),
+                        3 => {
+                            check_list(&mut cache.next_stamp, &mut cache.tabs, revisions.map(|r| r.tabs), seen, || {
+                                read.tabs()
+                            })
+                        }
+                        _ => Err(located("unknown snapshot read")),
+                    }
+                },
+                |ctx, reply| match reply {
+                    SnapshotReply::Missing => Ok(Val::undefined()),
+                    SnapshotReply::Unchanged => Ok(Val::bool(true)),
+                    SnapshotReply::Fresh(stamp, val) => {
+                        let frozen = value::to_val_frozen(ctx, val)?;
+                        Ok(ctx.array(&[Val::num(*stamp as f64), frozen]))
+                    }
+                },
+            ),
         ),
     ];
     let registrations = REGISTRATIONS.iter().map(|&(export, name, f)| {
@@ -647,8 +1070,11 @@ const REGISTRATIONS: &[(&str, &str, RegFn)] = &[
         let handler = handler_id(args, 1);
         let plugin = plugin.clone();
         let refs: Vec<&str> = types.iter().map(String::as_str).collect();
-        let running = format!("onEvent {}", types.join(","));
+        let running: Rc<str> = Rc::from(format!("onEvent {}", types.join(",")));
         setup.on_event(&refs, move |host, event| {
+            if plugin.buffer_if_dormant(handler, &running, event) {
+                return;
+            }
             plugin.run(Current::acting(host), |vm| {
                 let event_val = value::to_host(event).map_err(|e| e.to_string())?;
                 vm.call(handler, &running, vec![event_val]).map(drop)
@@ -660,7 +1086,9 @@ const REGISTRATIONS: &[(&str, &str, RegFn)] = &[
         let handler = handler_id(args, 0);
         let plugin = plugin.clone();
         setup.on_dispose(move |host| {
+            plugin.buffered.borrow_mut().clear();
             plugin.run(Current::acting(host), |vm| vm.call_sync(handler, "onDispose", vec![], "onDispose").map(drop));
+            plugin.end();
         });
         Ok(())
     }),
